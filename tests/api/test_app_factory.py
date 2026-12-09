@@ -53,6 +53,10 @@ def test_create_app_wires_pages_and_api_routers(tmp_path, monkeypatch):
     map_page = client.get("/map")
     assert map_page.status_code == 200
 
+    status_page = client.get("/status")
+    assert status_page.status_code == 200
+    assert "Station status" in status_page.text
+
 
 def _set_full_oidc_config(monkeypatch) -> None:
     monkeypatch.setattr(settings_module.settings, "oidc_issuer", "https://example.com/issuer")

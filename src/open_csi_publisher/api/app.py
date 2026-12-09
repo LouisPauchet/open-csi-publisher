@@ -18,6 +18,7 @@ from open_csi_publisher.api.routers import (
     datasets_api,
     pages,
     publish,
+    status,
 )
 from open_csi_publisher.core.builder import DatasetTooLargeError
 from open_csi_publisher.core.timeouts import DatasetBuildTimeoutError
@@ -57,6 +58,7 @@ def create_app() -> FastAPI:
     app.include_router(publish.router)
     app.include_router(auth.router)
     app.include_router(config_validator.router)
+    app.include_router(status.router)
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
     opendap_app = build_opendap_app(

@@ -1,0 +1,318 @@
+{% extends "base.html" %}
+
+{% block title %}Station status — {{ branding.site_name }}{% endblock %}
+
+{% block content %}
+{% macro pct(fraction) -%}
+{%- if fraction is none -%}–{%- elif fraction > 0 and fraction < 0.01 -%}&lt;1%{%- else -%}{{ '%.0f' | format(fraction * 100) }}%{%- endif -%}
+{%- endmacro %}
+{% set fresh_level = {"ok": "ok", "late": "warning", "stale": "critical"} %}
+<div class="status-page">
+  <div class="status-intro">
+    <h1>Station status</h1>
+    <p class="status-muted">
+      Last {{ window_hours }} h, as of {{ now.strftime('%Y-%m-%d %H:%M') }} UTC. The page refreshes every 5 minutes.
+    </p>
+  </div>
+
+  {% if problems %}
+  <section class="status-card status-card-warning">
+    <h2><span class="status-warn" aria-hidden="true">⚠</span> Datasets with configuration problems</h2>
+    <ul class="status-problems">
+      {% for problem in problems %}
+      <li>
+        <strong>{{ problem.dataset_id }}</strong>
+        <span class="status-muted">source {{ problem.source_id }}</span>
+        <ul>
+          {% for issue in problem.issues %}<li>{{ issue }}</li>{% endfor %}
+        </ul>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  {% if not stations and not problems %}
+  <p class="status-muted">There are no LoggerNet stations to show.</p>
+  {% endif %}
+
+  {% for station in stations %}
+  <section class="status-card status-card-{{ station.level }}">
+    <header class="status-card-head">
+      <span class="status-pill status-pill-{{ station.level }}">{{ station.level }}</span>
+      <h2>{{ station.name }}</h2>
+      {% if station.logger_model %}<span class="status-muted">{{ station.logger_model }}</span>{% endif %}
+
+      {% set battery = station.battery %}
+      {% if battery %}
+      <div class="status-battery" title="Battery voltage from column {{ battery.column }}, hourly minimum over the last {{ window_hours }} h">
+        <span class="status-text-{{ battery.level }}">
+          Battery {% if battery.latest is not none %}{{ '%.2f' | format(battery.latest) }} V{% else %}n/a{% endif %}
+        </span>
+        {% if battery.minimum is not none %}<span class="status-muted">min {{ '%.2f' | format(battery.minimum) }} V</span>{% endif %}
+        <svg class="status-spark" width="96" height="24" viewBox="-2 -2 100 28" aria-hidden="true">
+          <polyline points="{{ sparkline(battery.hourly_min) }}"></polyline>
+        </svg>
+        <span class="status-muted">{{ battery.column }}</span>
+      </div>
+      {% else %}
+      <div class="status-battery status-muted">No battery column found</div>
+      {% endif %}
+    </header>
+
+    <div class="status-table-wrap">
+      <table class="status-table">
+        <thead>
+          <tr>
+            <th>Table</th>
+            <th>Last record (UTC)</th>
+            <th>Past hour</th>
+            <th>Records per hour, last {{ window_hours }} h</th>
+            <th>NAN values</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for table in station.tables %}
+          <tr>
+            <td>
+              <a href="{{ root_path }}/visualize?dataset={{ table.dataset_id | urlencode }}">{{ table.title }}</a>
+              {% if table.issues %}
+              <span class="status-warn" title="{{ table.issues | join('; ') }}">⚠</span>
+              {% endif %}
+              <div class="status-muted">{{ table.table_name or table.dataset_id }}</div>
+              {% if table.issues %}
+              <details class="status-issues">
+                <summary>{{ table.issues | length }} configuration issue{{ 's' if table.issues | length > 1 }}</summary>
+                <ul>{% for issue in table.issues %}<li>{{ issue }}</li>{% endfor %}</ul>
+              </details>
+              {% endif %}
+            </td>
+
+            <td class="status-text-{{ fresh_level[table.freshness] }}">
+              {% if table.last_record %}
+              {{ table.last_record.strftime('%Y-%m-%d %H:%M') }}
+              <div class="status-muted">{{ table.age_text }} ago · {{ table.freshness }}</div>
+              {% else %}
+              never
+              {% endif %}
+            </td>
+
+            {% set expected = table.expected_per_hour %}
+            {% set last_count = table.hourly_counts[-1] %}
+            <td class="{% if expected and last_count < expected %}status-text-warning{% endif %}">
+              {{ last_count }}{% if expected %} / {{ expected }}{% endif %}
+              {% if table.nan.empty_rows[-1] %}
+              <div class="status-text-warning">{{ table.nan.empty_rows[-1] }} empty</div>
+              {% endif %}
+            </td>
+
+            <td>
+              <div class="status-bars">
+                {% for count in table.hourly_counts %}
+                {% set i = loop.index0 %}
+                {% set nan_fraction = table.nan.hourly_fraction[i] %}
+                {% set empty_rows = table.nan.empty_rows[i] %}
+                {% set fill = [count / (expected or 1), 1] | min %}
+                <span class="status-bar{% if expected and count < expected %} is-short{% endif %}{% if count == 0 %} is-empty{% endif %}"
+                  title="Hour until {{ hour_ends[i].strftime('%H:%M') }}: {{ count }}{% if expected %}/{{ expected }}{% endif %} records{% if nan_fraction is not none %}, {{ pct(nan_fraction) }} NAN{% endif %}{% if empty_rows %}, {{ empty_rows }} empty{% endif %}">
+                  <span class="status-bar-fill" style="height: {{ '%.0f' | format(fill * 100) }}%">
+                    {% if nan_fraction %}<span class="status-bar-nan" style="height: {{ '%.0f' | format(nan_fraction * 100) }}%"></span>{% endif %}
+                  </span>
+                </span>
+                {% endfor %}
+              </div>
+            </td>
+
+            <td>
+              {% if table.nan.window_fraction is none %}
+              <span class="status-muted">no data</span>
+              {% else %}
+              <span class="status-text-{{ table.nan.level }}">{{ pct(table.nan.last_hour_fraction) }}</span>
+              <span class="status-muted">past hour,</span>
+              {{ pct(table.nan.window_fraction) }} <span class="status-muted">{{ window_hours }} h</span>
+              {% if table.nan.flagged_columns %}
+              <ul class="status-flagged">
+                {% for name, fraction in table.nan.flagged_columns %}
+                <li class="{% if fraction >= 1 %}status-text-critical{% else %}status-text-warning{% endif %}">
+                  {{ name }} {{ pct(fraction) }}{% if fraction >= 1 %} (no data){% endif %}
+                </li>
+                {% endfor %}
+              </ul>
+              {% endif %}
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endfor %}
+</div>
+
+<script>
+  (function () {
+    setTimeout(function () { window.location.reload(); }, 5 * 60 * 1000);
+  })();
+</script>
+
+<style>
+  .status-page {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .status-intro h1 {
+    margin: 0 0 0.25rem;
+  }
+
+  .status-intro p {
+    margin: 0;
+  }
+
+  .status-muted {
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+
+  .status-text-ok { color: #2e7d32; }
+  .status-text-unknown { color: var(--muted); }
+  .status-text-warning { color: #b26a00; }
+  .status-text-critical { color: #c62828; font-weight: 600; }
+
+  .status-card {
+    border: 1px solid var(--border);
+    border-left-width: 6px;
+    border-radius: var(--brand-radius, 4px);
+    padding: 0.75rem 1rem;
+  }
+
+  .status-card h2 {
+    margin: 0;
+    font-size: 1.1rem;
+  }
+
+  .status-card-ok { border-left-color: #2e7d32; }
+  .status-card-unknown { border-left-color: #9e9e9e; }
+  .status-card-warning { border-left-color: #ed8b00; }
+  .status-card-critical { border-left-color: #c62828; }
+
+  .status-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    margin-bottom: 0.5rem;
+  }
+
+  .status-pill {
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    padding: 0.1rem 0.5rem;
+    border-radius: 999px;
+    color: #fff;
+  }
+
+  .status-pill-ok { background: #2e7d32; }
+  .status-pill-unknown { background: #757575; }
+  .status-pill-warning { background: #ed8b00; }
+  .status-pill-critical { background: #c62828; }
+
+  .status-battery {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .status-spark polyline {
+    fill: none;
+    stroke: var(--brand-primary, #006199);
+    stroke-width: 1.5;
+  }
+
+  .status-warn {
+    color: #ed8b00;
+    cursor: help;
+  }
+
+  .status-table-wrap {
+    overflow-x: auto;
+  }
+
+  .status-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+  }
+
+  .status-table th,
+  .status-table td {
+    text-align: left;
+    vertical-align: top;
+    padding: 0.4rem 0.6rem;
+    border-top: 1px solid var(--border);
+  }
+
+  .status-table th {
+    font-weight: 500;
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+
+  .status-bars {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 28px;
+  }
+
+  .status-bar {
+    position: relative;
+    width: 9px;
+    height: 100%;
+    background: #eef0f2;
+  }
+
+  .status-bar.is-empty {
+    outline: 1px solid #c62828;
+    outline-offset: -1px;
+  }
+
+  .status-bar-fill {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    background: #2e7d32;
+  }
+
+  .status-bar.is-short .status-bar-fill {
+    background: #ed8b00;
+  }
+
+  .status-bar-nan {
+    background: repeating-linear-gradient(45deg, #c62828 0 2px, #f4c7c7 2px 4px);
+  }
+
+  .status-flagged,
+  .status-problems,
+  .status-issues ul {
+    margin: 0.25rem 0 0;
+    padding-left: 1.1rem;
+  }
+
+  .status-issues summary {
+    cursor: pointer;
+    color: #b26a00;
+    font-size: 0.85rem;
+  }
+</style>
+{% endblock %}
