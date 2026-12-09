@@ -22,7 +22,7 @@ def _template_context(request: Request) -> dict:
     domain-root-relative path. Read from `settings` directly, not
     `request.scope["root_path"]` (ASGI root_path) — see api/app.py's
     create_app() docstring for why this app never sets that."""
-    return {"root_path": settings.root_path}
+    return {"root_path": settings.root_path, "status_url": settings.status_page_url}
 
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"

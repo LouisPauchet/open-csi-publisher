@@ -8,12 +8,12 @@ from sqlalchemy.exc import IntegrityError
 
 from open_csi_publisher.core.models import FileRecord
 from open_csi_publisher.state import repository
-from open_csi_publisher.state.models import FileIndexEntry
+from open_csi_publisher.state.models import FileIndexEntry, StatusSnapshot
 
 
 def test_create_all_creates_expected_tables(sqlite_engine):
     table_names = set(inspect(sqlite_engine).get_table_names())
-    assert {"config_versions", "file_index", "publish_log"} <= table_names
+    assert {"config_versions", "file_index", "publish_log", "status_snapshot"} <= table_names
 
 
 def test_file_index_size_column_is_big_integer():
@@ -175,3 +175,73 @@ def test_publish_log_entry_isolated_per_dataset_and_period(db_session):
     assert repository.get_publish_log_entry(db_session, "station_a", "2026-01").cached_file_path == "a.nc"
     assert repository.get_publish_log_entry(db_session, "station_a", "2026-02").cached_file_path == "b.nc"
     assert repository.get_publish_log_entry(db_session, "station_b", "2026-01").cached_file_path == "c.nc"
+
+
+def test_status_snapshot_none_when_never_checked(db_session):
+    assert repository.get_status_snapshot(db_session, "src", "station_a") is None
+
+
+def test_status_snapshot_saved_and_updated_in_place(db_session):
+    first = datetime(2026, 7, 19, 14, 0)
+    repository.save_status_snapshot(
+        db_session,
+        "src",
+        "station_a",
+        checked_at=first,
+        live_file="a.dat",
+        live_size=100,
+        summary={"times": [1, 2]},
+        read_issue=None,
+    )
+    later = datetime(2026, 7, 19, 14, 5)
+    repository.save_status_snapshot(
+        db_session,
+        "src",
+        "station_a",
+        checked_at=later,
+        live_file=None,
+        live_size=None,
+        summary=None,
+        read_issue="no data file matches file_pattern",
+    )
+
+    snapshot = repository.get_status_snapshot(db_session, "src", "station_a")
+    assert snapshot.checked_at == later
+    assert snapshot.summary is None
+    assert snapshot.read_issue == "no data file matches file_pattern"
+    assert db_session.query(StatusSnapshot).count() == 1
+
+
+def test_status_snapshot_keyed_by_source_and_dataset(db_session):
+    when = datetime(2026, 7, 19, 14, 0)
+    for source in ("src_a", "src_b"):
+        repository.save_status_snapshot(
+            db_session,
+            source,
+            "same_id",
+            checked_at=when,
+            live_file=f"{source}.dat",
+            live_size=1,
+            summary={},
+            read_issue=None,
+        )
+    assert repository.get_status_snapshot(db_session, "src_b", "same_id").live_file == "src_b.dat"
+
+
+def test_touch_status_snapshot_only_moves_checked_at(db_session):
+    repository.save_status_snapshot(
+        db_session,
+        "src",
+        "station_a",
+        checked_at=datetime(2026, 7, 19, 14, 0),
+        live_file="a.dat",
+        live_size=100,
+        summary={"times": [1]},
+        read_issue=None,
+    )
+    snapshot = repository.get_status_snapshot(db_session, "src", "station_a")
+    repository.touch_status_snapshot(db_session, snapshot, datetime(2026, 7, 19, 14, 2))
+
+    again = repository.get_status_snapshot(db_session, "src", "station_a")
+    assert again.checked_at == datetime(2026, 7, 19, 14, 2)
+    assert again.summary == {"times": [1]}
