@@ -66,3 +66,27 @@ class PublishLog(Base):
     software_version: Mapped[str] = mapped_column(String)
     generated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     cached_file_path: Mapped[str] = mapped_column(String)
+
+
+class StatusSnapshot(Base):
+    """The station status page's last look at one dataset (api/routers/status.py),
+    keyed by (source_id, dataset_id) because the page also reports two sources
+    sharing a dataset id. `summary` is a core.station_status.WindowSummary as
+    JSON, read from `live_file` at `live_size`; while the live file is unchanged
+    it is re-evaluated at each later time instead of reading the file again.
+    `read_issue` records why the last attempt could not read the dataset, so a
+    failing one isn't retried until checked_at is old enough either."""
+
+    __tablename__ = "status_snapshot"
+    __table_args__ = (
+        UniqueConstraint("source_id", "dataset_id", name="uq_status_snapshot_source_dataset"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[str] = mapped_column(String)
+    dataset_id: Mapped[str] = mapped_column(String, index=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime)
+    live_file: Mapped[str | None] = mapped_column(String, nullable=True)
+    live_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    read_issue: Mapped[str | None] = mapped_column(String, nullable=True)

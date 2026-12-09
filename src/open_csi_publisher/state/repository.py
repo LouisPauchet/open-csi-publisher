@@ -7,7 +7,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from open_csi_publisher.core.models import FileRecord
-from open_csi_publisher.state.models import ConfigVersion, FileIndexEntry, PublishLog
+from open_csi_publisher.state.models import (
+    ConfigVersion,
+    FileIndexEntry,
+    PublishLog,
+    StatusSnapshot,
+)
 
 
 def get_current_config_version(session: Session, dataset_id: str) -> ConfigVersion | None:
@@ -110,3 +115,40 @@ def _to_file_record(entry: FileIndexEntry) -> FileRecord:
         variables=entry.variables,
         status=entry.status,  # type: ignore[arg-type]
     )
+
+
+def get_status_snapshot(session: Session, source_id: str, dataset_id: str) -> StatusSnapshot | None:
+    stmt = select(StatusSnapshot).where(
+        StatusSnapshot.source_id == source_id, StatusSnapshot.dataset_id == dataset_id
+    )
+    return session.scalars(stmt).first()
+
+
+def save_status_snapshot(
+    session: Session,
+    source_id: str,
+    dataset_id: str,
+    *,
+    checked_at: datetime,
+    live_file: str | None,
+    live_size: int | None,
+    summary: dict[str, Any] | None,
+    read_issue: str | None,
+) -> StatusSnapshot:
+    snapshot = get_status_snapshot(session, source_id, dataset_id)
+    if snapshot is None:
+        snapshot = StatusSnapshot(source_id=source_id, dataset_id=dataset_id)
+        session.add(snapshot)
+    snapshot.checked_at = checked_at
+    snapshot.live_file = live_file
+    snapshot.live_size = live_size
+    snapshot.summary = summary
+    snapshot.read_issue = read_issue
+    session.flush()
+    return snapshot
+
+
+def touch_status_snapshot(session: Session, snapshot: StatusSnapshot, checked_at: datetime) -> None:
+    """The data file was re-checked and found unchanged: keep the stored summary."""
+    snapshot.checked_at = checked_at
+    session.flush()
