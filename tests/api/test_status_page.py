@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import html
-from datetime import datetime
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -12,9 +14,12 @@ from open_csi_publisher.api.auth import User, get_current_user
 from open_csi_publisher.api.deps import get_dataset_locations, get_db_session
 from open_csi_publisher.api.routers import status as status_module
 from open_csi_publisher.providers.config.folder import FolderConfigProvider
+from open_csi_publisher.providers.data.generic_csv.provider import GenericCsvDataProvider
 from open_csi_publisher.providers.data.loggernet.provider import LoggerNetDataProvider
 from open_csi_publisher.sources import DatasetLocation
-from ..conftest import requires_mount
+from ..conftest import FIXTURE_CONFIG_DIR, SAMPLE_CONFIG_DIR, requires_mount
+
+GENERIC_CSV_ROOT = FIXTURE_CONFIG_DIR.parent / "generic_csv"
 
 # The sample data under mount/ ends on 2026-07-19 (Kapp Thordsen's last record
 # is 13:20), so "now" is pinned just after it rather than read from the clock.
@@ -162,3 +167,93 @@ def test_dataset_without_data_file_listed_as_problem(app, sample_config_dir, tmp
 
     assert "Datasets with configuration problems" in body
     assert "no data file matches file_pattern" in body
+
+
+# --- mount-free: a small TOA5 station written into tmp_path ------------------
+
+
+def _write_station(tmp_path: Path) -> DatasetLocation:
+    """A logger table with 6 h of 10-minute records ending at 13:50, a battery
+    column, RH dead in the last hour, and a config that also maps a column the
+    file doesn't have."""
+    data_dir = tmp_path / "data" / "Tmp"
+    data_dir.mkdir(parents=True)
+    rows = [
+        '"TOA5","TMP_LOGGER","CR1000X","1","OS","prog","1","Table_10min"',
+        '"TIMESTAMP","RECORD","BattV_Min","AirT_C","RH"',
+        '"TS","RN","Volts","degC","%"',
+        '"","","Min","Avg","Avg"',
+    ]
+    times = [FIXED_NOW - timedelta(minutes=10 * k) for k in range(36, 0, -1)]
+    for record, t in enumerate(times):
+        rh = '"NAN"' if FIXED_NOW - t <= timedelta(hours=1) else "81.5"
+        rows.append(f'"{t:%Y-%m-%d %H:%M:%S}",{record},12.7,3.5,{rh}')
+    (data_dir / "Tmp_Table.dat").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    config = json.loads((SAMPLE_CONFIG_DIR / "kapp_thordsen_10minute.json").read_text())
+    config["id"] = "tmp_station"
+    config["metadata"]["title"] = "Temporary test station"
+    config["source_config"]["file_pattern"] = "Tmp/Tmp_Table.dat"
+    config["variables"] = [{"raw_name": "AirT_C"}, {"raw_name": "Snow_depth"}]
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    (config_dir / "tmp_station.json").write_text(json.dumps(config), encoding="utf-8")
+
+    return DatasetLocation(
+        "tmp",
+        "tmp_station",
+        FolderConfigProvider(config_dir),
+        LoggerNetDataProvider(tmp_path / "data"),
+    )
+
+
+def _client_for(app, locations) -> TestClient:
+    app.dependency_overrides[get_dataset_locations] = lambda: locations
+    return TestClient(app)
+
+
+def test_station_card_from_a_data_file(app, tmp_path):
+    body = html.unescape(_client_for(app, [_write_station(tmp_path)]).get("/status").text)
+
+    assert "TMP_LOGGER" in body
+    assert "Temporary test station" in body
+    assert "10 min ago" in body
+    assert "12.70 V" in body
+    assert 'class="status-spark"' in body
+    assert "High NAN" in body
+    assert "RH · 100 % · no data" not in body  # RH is NAN only in the last hour
+    assert "configured columns not in data file: Snow_depth" in body
+
+
+def test_clean_non_loggernet_dataset_is_not_shown(app):
+    generic = DatasetLocation(
+        "generic",
+        "generic_csv_demo",
+        FolderConfigProvider(GENERIC_CSV_ROOT / "configs"),
+        GenericCsvDataProvider(GENERIC_CSV_ROOT / "data"),
+    )
+    response = _client_for(app, [generic]).get("/status")
+
+    assert response.status_code == 200
+    assert "generic_csv_demo" not in response.text
+    assert "There are no LoggerNet stations to show." in response.text
+
+
+def test_config_failing_schema_validation_is_a_problem(app, tmp_path):
+    (tmp_path / "half_done.json").write_text('{"id": "half_done"}', encoding="utf-8")
+    location = DatasetLocation(
+        "src", "half_done", FolderConfigProvider(tmp_path), LoggerNetDataProvider(tmp_path)
+    )
+    body = _client_for(app, [location]).get("/status").text
+
+    assert "config invalid: does not match the config schema" in body
+
+
+def test_config_that_cannot_be_loaded_is_a_problem(app, tmp_path):
+    location = DatasetLocation(
+        "src", "vanished", FolderConfigProvider(tmp_path), LoggerNetDataProvider(tmp_path)
+    )
+    body = _client_for(app, [location]).get("/status").text
+
+    assert "vanished" in body
+    assert "config invalid: could not be loaded" in body

@@ -10,6 +10,7 @@ import xarray as xr
 
 from open_csi_publisher.core.config_schema import DatasetConfig
 from open_csi_publisher.core.models import FileRecord
+from open_csi_publisher.core.timeouts import DatasetBuildTimeoutError
 from open_csi_publisher.index.status_service import get_window_summary
 from open_csi_publisher.providers.base import DataProvider
 from open_csi_publisher.providers.data.loggernet.fileset import AmbiguousFileSetError
@@ -30,6 +31,7 @@ class CountingProvider(DataProvider):
         self.index_calls = 0
         self.read_calls = 0
         self.index_error: Exception | None = None
+        self.read_error: Exception | None = None
         times = pd.date_range(end=NOW, periods=72, freq="10min")
         self.ds = xr.Dataset(
             {
@@ -59,6 +61,8 @@ class CountingProvider(DataProvider):
 
     def read_range(self, source_config, files, start, end, variables=None):
         self.read_calls += 1
+        if self.read_error is not None:
+            raise self.read_error
         return self.ds.sel(time=slice(start, end))
 
 
@@ -151,3 +155,33 @@ def test_recovers_after_a_failure_once_the_interval_has_passed(
     assert result.issue is None
     assert result.summary is not None
     assert provider.read_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "issue"),
+    [
+        (DatasetBuildTimeoutError("slow mount"), "listing the data files timed out"),
+        (OSError("mount gone"), "data files could not be listed"),
+    ],
+)
+def test_file_listing_failures_become_issues(db_session, location, config, provider, error, issue):
+    provider.index_error = error
+    result = _get(db_session, location, config, NOW)
+    assert result.summary is None
+    assert result.issue == issue
+
+
+@pytest.mark.parametrize(
+    ("error", "issue"),
+    [
+        (DatasetBuildTimeoutError("slow read"), "reading recent data timed out"),
+        (ValueError("garbled file"), "recent data could not be read"),
+    ],
+)
+def test_data_read_failures_become_issues(db_session, location, config, provider, error, issue):
+    provider.read_error = error
+    result = _get(db_session, location, config, NOW)
+    assert result.summary is None
+    assert result.issue == issue
+    snapshot = repository.get_status_snapshot(db_session, "src", "kapp_thordsen_10minute")
+    assert snapshot.read_issue == issue

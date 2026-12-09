@@ -506,3 +506,12 @@ def test_status_moves_forward_in_time_without_rereading():
     # the records where WS was NAN have left the window
     assert table.nan.flagged_columns == []
     assert table.nan.window_fraction == 0.0
+
+
+def test_configured_battery_column_holding_text_reads_as_not_available():
+    times = _window_times(3)
+    ds = _ds({"Batt_status": (np.array(["OK", "LOW", "OK"], dtype=object), "", "Smp")}, times)
+    summary = ss.summarize_window(ds, battery_columns=["Batt_status"])
+    assert summary.battery_column == "Batt_status"
+    assert summary.battery == [None, None, None]
+    assert ss.battery_summary(summary, NOW).latest is None
