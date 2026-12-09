@@ -88,6 +88,37 @@ Then set `ROOT_PATH: "/csi-publisher"` in `docker-compose.yml`'s `environment:` 
 match. Left unset (the default), the app behaves exactly as if mounted at the domain root —
 no proxy required.
 
+### Status page at its own URL
+
+The station status page (`/status`) can be published at its own address while the rest of
+the app stays under `ROOT_PATH` — for example the catalog at `https://host/catalog/` and the
+status page at `https://host/status`. Add a second proxy rule that forwards that one path
+**unchanged** (the app serves the page at `/status`, so nothing needs stripping):
+
+```nginx
+location /catalog/ {
+    proxy_pass http://open-csi-publisher:8000/;
+    proxy_set_header Host $host;
+}
+
+location = /status {
+    proxy_pass http://open-csi-publisher:8000/status;
+    proxy_set_header Host $host;
+}
+```
+
+and set both variables:
+
+```yaml
+ROOT_PATH: "/catalog"
+STATUS_URL: "/status"
+```
+
+`STATUS_URL` only changes where the header's "Status" link points. The page itself keeps
+writing its links and assets with `ROOT_PATH` (`/catalog/static/...`,
+`/catalog/visualize?dataset=...`), which the first rule serves, and it stays reachable at
+`/catalog/status` too.
+
 ## Manual verification
 
 ```sh
