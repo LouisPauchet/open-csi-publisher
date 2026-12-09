@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 from open_csi_publisher.core import station_status as ss
 
@@ -96,3 +97,94 @@ def test_classify_freshness(age, interval, expected):
 )
 def test_format_age(age, expected):
     assert ss.format_age(age) == expected
+
+
+# --- battery ----------------------------------------------------------------
+
+
+def _ds(columns: dict[str, tuple], times) -> xr.Dataset:
+    """columns: name -> (values, loggernet_units, loggernet_agg_type)."""
+    ds = xr.Dataset(
+        {name: ("time", np.asarray(values)) for name, (values, _, _) in columns.items()},
+        coords={"time": np.asarray(times, dtype="datetime64[ns]")},
+    )
+    for name, (_, units, agg) in columns.items():
+        ds[name].attrs.update(loggernet_units=units, loggernet_agg_type=agg)
+    return ds
+
+
+def _window_times(n: int = 72) -> np.ndarray:
+    """n 10-minute records ending exactly at NOW."""
+    return pd.date_range(end=NOW, periods=n, freq="10min").to_numpy()
+
+
+@pytest.mark.parametrize(
+    ("name", "units", "agg"),
+    [
+        ("BattV_Min", "volts", "Min"),
+        ("BattV", "Volts", "Smp"),
+        ("Batt_Volt_Min", "Volts", "Min"),
+        ("battery_voltage_Avg", "V", "Avg"),
+    ],
+)
+def test_find_battery_column_detects_known_name_variants(name, units, agg):
+    times = _window_times(3)
+    ds = _ds({name: ([12.5] * 3, units, agg), "PTemp_C": ([5.0] * 3, "degC", "Smp")}, times)
+    assert ss.find_battery_column(ds) == name
+
+
+def test_find_battery_column_prefers_min_over_sample():
+    times = _window_times(3)
+    ds = _ds(
+        {"BattV": ([12.5] * 3, "Volts", "Smp"), "BattV_Min": ([12.4] * 3, "Volts", "Min")}, times
+    )
+    assert ss.find_battery_column(ds) == "BattV_Min"
+
+
+def test_find_battery_column_rejects_non_voltage_units():
+    times = _window_times(3)
+    ds = _ds({"Batt_Temp": ([5.0] * 3, "degC", "Smp")}, times)
+    assert ss.find_battery_column(ds) is None
+
+
+def test_find_battery_column_uses_configured_battery_voltage_first():
+    times = _window_times(3)
+    ds = _ds({"BattV": ([12.5] * 3, "Volts", "Smp"), "Vbus": ([12.1] * 3, "", "Smp")}, times)
+    assert ss.find_battery_column(ds, configured=["Vbus"]) == "Vbus"
+    # a configured name absent from the file falls back to auto-detection
+    assert ss.find_battery_column(ds, configured=["Missing"]) == "BattV"
+
+
+def test_battery_summary_latest_minimum_and_hourly_minimums():
+    times = _window_times()
+    values = np.full(72, 12.6)
+    values[10] = 11.9
+    values[-1] = 12.4
+    ds = _ds({"BattV_Min": (values, "volts", "Min")}, times)
+
+    summary = ss.battery_summary(ds, "BattV_Min", NOW)
+
+    assert summary.column == "BattV_Min"
+    assert summary.latest == pytest.approx(12.4)
+    assert summary.minimum == pytest.approx(11.9)
+    assert len(summary.hourly_min) == ss.WINDOW_HOURS
+    assert summary.hourly_min[1] == pytest.approx(11.9)
+    assert summary.hourly_min[-1] == pytest.approx(12.4)
+    assert summary.level == "ok"
+
+
+def test_battery_summary_all_nan_is_not_available():
+    times = _window_times(6)
+    ds = _ds({"BattV_Min": ([np.nan] * 6, "volts", "Min")}, times)
+    summary = ss.battery_summary(ds, "BattV_Min", NOW)
+    assert summary.latest is None
+    assert summary.minimum is None
+    assert summary.level == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("volts", "expected"),
+    [(12.8, "ok"), (11.5, "ok"), (11.3, "warning"), (11.0, "warning"), (10.9, "critical")],
+)
+def test_classify_battery(volts, expected):
+    assert ss.classify_battery(volts) == expected

@@ -11,10 +11,13 @@ any configuration change (no new Settings, no new dataset-config fields).
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Iterable, Literal
 
 import numpy as np
+import xarray as xr
 
 WINDOW_HOURS = 12
 
@@ -25,7 +28,12 @@ COLLECTION_GRACE = timedelta(minutes=10)
 # Used when the logging interval can't be detected (fewer than two records).
 FALLBACK_ON_TIME = timedelta(hours=1)
 
+# 12 V lead-acid systems, the common case for CSI stations.
+BATTERY_WARNING_BELOW = 11.5
+BATTERY_CRITICAL_BELOW = 11.0
+
 Freshness = Literal["ok", "late", "stale"]
+Level = Literal["ok", "unknown", "warning", "critical"]
 
 _HOUR = np.timedelta64(3600, "s")
 
@@ -96,3 +104,77 @@ def format_age(age: timedelta | None) -> str:
         return f"{hours} h {minutes} min" if minutes else f"{hours} h"
     days, hours = divmod(hours, 24)
     return f"{days} d {hours} h" if hours else f"{days} d"
+
+
+# --- battery ----------------------------------------------------------------
+
+_BATTERY_NAME = re.compile(r"^batt|batt.*volt|battery", re.IGNORECASE)
+_VOLT_UNITS = {"v", "volt", "volts", "vdc"}
+_AGG_PREFERENCE = {"min": 0, "smp": 1, "avg": 2}
+
+
+@dataclass(frozen=True)
+class BatterySummary:
+    column: str
+    latest: float | None
+    minimum: float | None
+    hourly_min: list[float | None]
+    level: Level
+
+
+def find_battery_column(ds: xr.Dataset, configured: Iterable[str] = ()) -> str | None:
+    """The raw column holding battery voltage. A column the dataset config maps
+    to standard_name `battery_voltage` wins; otherwise one is detected from the
+    TOA5 header: a battery-like name (BattV, Batt_Volt, battery_voltage...) with
+    volt units, preferring the minimum over a sample over an average, since a
+    minimum is what reveals a battery sagging under load."""
+    for name in configured:
+        if name in ds.data_vars:
+            return name
+
+    candidates = []
+    for name, var in ds.data_vars.items():
+        units = str(var.attrs.get("loggernet_units", "")).strip().lower()
+        if not _BATTERY_NAME.search(str(name)) or units not in _VOLT_UNITS:
+            continue
+        agg = str(var.attrs.get("loggernet_agg_type", "")).strip().lower()
+        candidates.append((_AGG_PREFERENCE.get(agg, len(_AGG_PREFERENCE)), str(name)))
+    return min(candidates)[1] if candidates else None
+
+
+def classify_battery(volts: float | None) -> Level:
+    if volts is None:
+        return "unknown"
+    if volts < BATTERY_CRITICAL_BELOW:
+        return "critical"
+    if volts < BATTERY_WARNING_BELOW:
+        return "warning"
+    return "ok"
+
+
+def battery_summary(
+    ds: xr.Dataset, column: str, now: datetime, hours: int = WINDOW_HOURS
+) -> BatterySummary:
+    """Latest and minimum voltage over the window, plus the minimum of each
+    hourly bucket (the sparkline). NaN readings are ignored, so a battery
+    column that is entirely NaN reports None ("n/a"), never a stale value."""
+    values = _float_values(ds[column])
+    indices = bucket_indices(ds["time"].values, now, hours)
+    in_window = (indices >= 0) & ~np.isnan(values)
+
+    hourly_min: list[float | None] = []
+    for i in range(hours):
+        bucket = values[in_window & (indices == i)]
+        hourly_min.append(float(bucket.min()) if bucket.size else None)
+
+    valid = values[in_window]
+    latest = float(valid[-1]) if valid.size else None
+    minimum = float(valid.min()) if valid.size else None
+    return BatterySummary(column, latest, minimum, hourly_min, classify_battery(latest))
+
+
+def _float_values(var: xr.DataArray) -> np.ndarray:
+    try:
+        return np.asarray(var.values, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(var.shape, np.nan)
