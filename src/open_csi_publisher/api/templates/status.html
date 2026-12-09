@@ -283,6 +283,25 @@
 </script>
 
 <style>
+  /* The site layout pins header and footer and scrolls inside each page
+     (made for the full-height map and chart pages). A long list scrolls
+     better as an ordinary page: the window scrolls, as site.css already
+     falls back to on small screens. Scoped to this page only. */
+  html:has(.st-page),
+  body:has(.st-page) {
+    height: auto;
+  }
+
+  body:has(.st-page) {
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  main:has(.st-page) {
+    display: block;
+    overflow: visible;
+  }
+
   .st-page {
     --st-good: #0aac23;
     --st-warning: #fbb315;
@@ -295,9 +314,6 @@
     --st-accent: var(--brand-primary, #006199);
     --st-track: #e3edf4;
 
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 1.25rem;
