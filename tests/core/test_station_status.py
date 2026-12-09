@@ -343,3 +343,111 @@ def test_missing_columns_resolves_old_names_and_members():
     ]
     file_columns = ["RECORD", "AirT_C", "RH", "Tsoil_1"]
     assert ss.missing_columns(variables, file_columns) == ["WS_ms", "Tsoil_2"]
+
+
+# --- table status & grouping by station -------------------------------------
+
+
+def _station_ds(station: str, n: int = 72, end: datetime = NOW, batt: float = 12.6) -> xr.Dataset:
+    times = pd.date_range(end=end, periods=n, freq="10min").to_numpy()
+    ds = _ds(
+        {
+            "RECORD": (np.arange(n), "RN", ""),
+            "BattV_Min": (np.full(n, batt), "volts", "Min"),
+            "AirT_C": (np.full(n, 3.0), "degC", "Avg"),
+        },
+        times,
+    )
+    ds.attrs.update(station_name=station, logger_model="CR1000X", table_name="Table_10min")
+    return ds
+
+
+def test_build_table_status_healthy():
+    table = ss.build_table_status(
+        _station_ds("Kapp"), now=NOW, dataset_id="kapp_10min", source_id="real", title="Kapp"
+    )
+    assert table.station_name == "Kapp"
+    assert table.logger_model == "CR1000X"
+    assert table.last_record == NOW
+    assert table.age_text == "0 s"
+    assert table.freshness == "ok"
+    assert table.interval == timedelta(minutes=10)
+    assert table.expected_per_hour == 6
+    assert table.hourly_counts == [6] * ss.WINDOW_HOURS
+    assert table.battery is not None and table.battery.column == "BattV_Min"
+    assert table.nan is not None and table.nan.level == "ok"
+    assert table.issues == []
+    assert table.level == "ok"
+
+
+def test_build_table_status_with_config_issue_is_a_warning():
+    table = ss.build_table_status(
+        _station_ds("Kapp"),
+        now=NOW,
+        dataset_id="kapp_10min",
+        source_id="real",
+        title="Kapp",
+        issues=['duplicate dataset id "kapp_10min" (also in source "b")'],
+    )
+    assert table.level == "warning"
+
+
+def test_build_table_status_no_rows_in_window_uses_index_last_record():
+    empty = _station_ds("Kapp").isel(time=slice(0, 0))
+    last = NOW - timedelta(days=3)
+    table = ss.build_table_status(
+        empty, now=NOW, dataset_id="kapp", source_id="real", title="Kapp", last_record=last
+    )
+    assert table.last_record == last
+    assert table.freshness == "stale"
+    assert table.hourly_counts == [0] * ss.WINDOW_HOURS
+    assert table.battery is not None and table.battery.latest is None
+    assert table.level == "critical"
+
+
+def test_build_table_status_low_battery_is_critical():
+    table = ss.build_table_status(
+        _station_ds("Kapp", batt=10.5), now=NOW, dataset_id="k", source_id="s", title="K"
+    )
+    assert table.level == "critical"
+
+
+def test_group_by_station_merges_tables_and_orders_worst_first():
+    ok_a = ss.build_table_status(
+        _station_ds("Alpha"), now=NOW, dataset_id="alpha_10min", source_id="s", title="A10"
+    )
+    late_a = ss.build_table_status(
+        _station_ds("Alpha", end=NOW - timedelta(hours=1), batt=12.1),
+        now=NOW,
+        dataset_id="alpha_1h",
+        source_id="s",
+        title="A1h",
+    )
+    stale_b = ss.build_table_status(
+        _station_ds("Bravo", end=NOW - timedelta(days=2)),
+        now=NOW,
+        dataset_id="bravo",
+        source_id="s",
+        title="B",
+    )
+    ok_c = ss.build_table_status(
+        _station_ds("Charlie"), now=NOW, dataset_id="charlie", source_id="s", title="C"
+    )
+
+    stations = ss.group_by_station([ok_c, ok_a, stale_b, late_a])
+
+    assert [s.name for s in stations] == ["Bravo", "Alpha", "Charlie"]
+    alpha = stations[1]
+    assert [t.dataset_id for t in alpha.tables] == ["alpha_1h", "alpha_10min"]
+    assert alpha.level == "warning"
+    assert alpha.logger_model == "CR1000X"
+    # battery comes from the table with the most recent record
+    assert alpha.battery is not None and alpha.battery.latest == pytest.approx(12.6)
+
+
+def test_sparkline_points_scale_into_box_and_skip_gaps():
+    points = ss.sparkline_points([12.0, None, 13.0, 12.5], width=30, height=10)
+    assert points == "0.0,10.0 20.0,0.0 30.0,5.0"
+    assert ss.sparkline_points([None, None], width=30, height=10) == ""
+    # a flat series sits in the middle rather than dividing by zero
+    assert ss.sparkline_points([12.0, 12.0], width=10, height=10) == "0.0,5.0 10.0,5.0"

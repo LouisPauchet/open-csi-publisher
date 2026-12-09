@@ -12,7 +12,7 @@ any configuration change (no new Settings, no new dataset-config fields).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Iterable, Literal
@@ -338,6 +338,154 @@ def missing_columns(variables: Iterable[VariableSpec], file_columns: Iterable[st
         elif not present.intersection(spec.all_raw_names()):
             missing.append(spec.raw_name)  # type: ignore[arg-type]
     return missing
+
+
+# --- table status & grouping by station -------------------------------------
+
+_SEVERITY: dict[str, int] = {"ok": 0, "unknown": 1, "warning": 2, "critical": 3}
+_FRESHNESS_LEVEL: dict[str, Level] = {"ok": "ok", "late": "warning", "stale": "critical"}
+
+
+def worst(*levels: Level) -> Level:
+    return max(levels, key=_SEVERITY.__getitem__, default="ok")
+
+
+@dataclass(frozen=True)
+class TableStatus:
+    """One dataset (one logger table) on the status page."""
+
+    dataset_id: str
+    source_id: str
+    title: str
+    station_name: str
+    logger_model: str
+    table_name: str
+    last_record: datetime | None
+    age_text: str
+    freshness: Freshness
+    interval: timedelta | None
+    expected_per_hour: int | None
+    hourly_counts: list[int]
+    nan: NanSummary
+    battery: BatterySummary | None
+    issues: list[str]
+    level: Level
+
+
+@dataclass(frozen=True)
+class StationStatus:
+    """One physical logger: the tables sharing a TOA5 header station name."""
+
+    name: str
+    logger_model: str
+    tables: list[TableStatus]
+    battery: BatterySummary | None
+    level: Level
+
+
+@dataclass(frozen=True)
+class ProblemEntry:
+    """A dataset that has configuration issues and could not be read at all."""
+
+    source_id: str
+    dataset_id: str
+    issues: list[str] = field(default_factory=list)
+
+
+def build_table_status(
+    ds: xr.Dataset,
+    *,
+    now: datetime,
+    dataset_id: str,
+    source_id: str,
+    title: str,
+    last_record: datetime | None = None,
+    issues: Iterable[str] = (),
+    battery_columns: Iterable[str] = (),
+    string_columns: Iterable[str] = (),
+    hours: int = WINDOW_HOURS,
+) -> TableStatus:
+    """`ds` holds a table's raw columns for (at least) the window; its TOA5
+    header attrs name the station. `last_record` comes from the file index and
+    is only used when the window holds no records (a station silent > 12h)."""
+    times = _as_datetime64(ds["time"].values)
+    if times.size:
+        last_record = datetime.fromisoformat(str(times.max().astype("datetime64[us]")))
+    age = now - last_record if last_record is not None else None
+    interval = detect_interval(times)
+    freshness = classify_freshness(age, interval)
+
+    nan = nan_summary(ds, now, hours, exclude=string_columns)
+    battery_column = find_battery_column(ds, battery_columns)
+    battery = battery_summary(ds, battery_column, now, hours) if battery_column else None
+
+    issues = list(issues)
+    level = worst(
+        _FRESHNESS_LEVEL[freshness],
+        nan.level if nan.level != "unknown" else "ok",
+        battery.level if battery is not None and battery.level != "unknown" else "ok",
+        "warning" if issues else "ok",
+    )
+    return TableStatus(
+        dataset_id=dataset_id,
+        source_id=source_id,
+        title=title,
+        station_name=str(ds.attrs.get("station_name") or dataset_id),
+        logger_model=str(ds.attrs.get("logger_model", "")),
+        table_name=str(ds.attrs.get("table_name", "")),
+        last_record=last_record,
+        age_text=format_age(age),
+        freshness=freshness,
+        interval=interval,
+        expected_per_hour=expected_per_hour(interval),
+        hourly_counts=hourly_counts(times, now, hours),
+        nan=nan,
+        battery=battery,
+        issues=issues,
+        level=level,
+    )
+
+
+def group_by_station(tables: Iterable[TableStatus]) -> list[StationStatus]:
+    """Tables grouped by TOA5 station name, worst station first. A station's
+    battery is read from its table with the most recent record."""
+    by_name: dict[str, list[TableStatus]] = defaultdict(list)
+    for table in tables:
+        by_name[table.station_name].append(table)
+
+    stations = []
+    for name, group in by_name.items():
+        group.sort(key=lambda t: (-_SEVERITY[t.level], t.title, t.dataset_id))
+        with_battery = [t for t in group if t.battery is not None]
+        newest = max(with_battery, key=lambda t: t.last_record or datetime.min, default=None)
+        stations.append(
+            StationStatus(
+                name=name,
+                logger_model=next((t.logger_model for t in group if t.logger_model), ""),
+                tables=group,
+                battery=newest.battery if newest is not None else None,
+                level=worst(*(t.level for t in group)),
+            )
+        )
+    stations.sort(key=lambda s: (-_SEVERITY[s.level], s.name))
+    return stations
+
+
+def sparkline_points(values: list[float | None], *, width: float, height: float) -> str:
+    """SVG polyline `points` for a series, scaled into a width x height box (y
+    grows downward). None values leave a gap in x but are not drawn."""
+    present = [v for v in values if v is not None]
+    if not present:
+        return ""
+    low, high = min(present), max(present)
+    step = width / (len(values) - 1) if len(values) > 1 else 0.0
+    points = []
+    for i, value in enumerate(values):
+        if value is None:
+            continue
+        y = height / 2 if high == low else height - (value - low) / (high - low) * height
+        points.append(f"{i * step:.1f},{y:.1f}")
+    return " ".join(points)
 
 
 def _float_values(var: xr.DataArray) -> np.ndarray:
