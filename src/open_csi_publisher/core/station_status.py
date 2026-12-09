@@ -13,11 +13,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Iterable, Literal
+from typing import TYPE_CHECKING, Iterable, Literal
 
 import numpy as np
 import xarray as xr
+
+if TYPE_CHECKING:
+    from open_csi_publisher.core.config_schema import VariableSpec
 
 WINDOW_HOURS = 12
 
@@ -263,6 +267,77 @@ def classify_nan(
     if recent > NAN_WARNING_ABOVE or flagged_columns:
         return "warning"
     return "ok"
+
+
+# --- configuration issues ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ConfigEntry:
+    """One dataset location as the status page sees it: `config_id` is the
+    loaded config's own `id` (None when it could not be loaded, with `error`
+    saying why in a short, user-safe message)."""
+
+    source_id: str
+    dataset_id: str
+    config_id: str | None
+    error: str | None = None
+
+
+def config_issues(entries: Iterable[ConfigEntry]) -> dict[tuple[str, str], list[str]]:
+    """Problems with how datasets are configured, keyed by (source_id,
+    dataset_id). The app addresses a dataset by its config file name (or
+    ThingsBoard device name) and keeps its state under that id, so two
+    locations sharing one id silently shadow each other (the first one wins).
+    """
+    entries = list(entries)
+    issues: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    by_dataset_id: dict[str, list[ConfigEntry]] = defaultdict(list)
+    by_config_id: dict[str, list[ConfigEntry]] = defaultdict(list)
+    for entry in entries:
+        by_dataset_id[entry.dataset_id].append(entry)
+        if entry.config_id is not None:
+            by_config_id[entry.config_id].append(entry)
+
+    for entry in entries:
+        key = (entry.source_id, entry.dataset_id)
+        if entry.error is not None:
+            issues[key].append(f"config invalid: {entry.error}")
+
+        other_sources = [e.source_id for e in by_dataset_id[entry.dataset_id] if e is not entry]
+        if other_sources:
+            also = ", ".join(f'"{s}"' for s in other_sources)
+            issues[key].append(f'duplicate dataset id "{entry.dataset_id}" (also in source {also})')
+
+        if entry.config_id is None:
+            continue
+        other_files = sorted(
+            {e.dataset_id for e in by_config_id[entry.config_id]} - {entry.dataset_id}
+        )
+        if other_files:
+            also = ", ".join(f'"{d}"' for d in other_files)
+            issues[key].append(f'duplicate config id "{entry.config_id}" (also used by {also})')
+        if entry.config_id != entry.dataset_id:
+            issues[key].append(
+                f'config id "{entry.config_id}" does not match its file name "{entry.dataset_id}"'
+            )
+
+    return dict(issues)
+
+
+def missing_columns(variables: Iterable[VariableSpec], file_columns: Iterable[str]) -> list[str]:
+    """Configured raw columns absent from the data file. A plain variable is
+    present when its raw name or any of its old_names is; each member of an
+    extra_dimension variable is its own column."""
+    present = set(file_columns)
+    missing: list[str] = []
+    for spec in variables:
+        if spec.extra_dimension is not None:
+            missing.extend(m.raw_name for m in spec.members if m.raw_name not in present)
+        elif not present.intersection(spec.all_raw_names()):
+            missing.append(spec.raw_name)  # type: ignore[arg-type]
+    return missing
 
 
 def _float_values(var: xr.DataArray) -> np.ndarray:

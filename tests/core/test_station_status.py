@@ -8,6 +8,7 @@ import pytest
 import xarray as xr
 
 from open_csi_publisher.core import station_status as ss
+from open_csi_publisher.core.config_schema import VariableSpec
 
 NOW = datetime(2026, 7, 19, 14, 0, 0)
 
@@ -283,3 +284,62 @@ def test_nan_summary_without_rows_in_window_is_unknown():
     assert summary.last_hour_fraction is None
     assert summary.hourly_fraction == [None] * ss.WINDOW_HOURS
     assert summary.level == "unknown"
+
+
+# --- configuration issues ---------------------------------------------------
+
+
+def _entry(source, dataset, config_id="same", error=None):
+    return ss.ConfigEntry(
+        source_id=source,
+        dataset_id=dataset,
+        config_id=dataset if config_id == "same" else config_id,
+        error=error,
+    )
+
+
+def test_clean_configs_have_no_issues():
+    issues = ss.config_issues([_entry("a", "x"), _entry("a", "y"), _entry("b", "z")])
+    assert issues == {}
+
+
+def test_same_dataset_id_in_two_sources_flags_both():
+    issues = ss.config_issues([_entry("a", "x"), _entry("b", "x"), _entry("a", "y")])
+    assert issues[("a", "x")] == ['duplicate dataset id "x" (also in source "b")']
+    assert issues[("b", "x")] == ['duplicate dataset id "x" (also in source "a")']
+    assert ("a", "y") not in issues
+
+
+def test_duplicate_config_id_under_different_file_names():
+    issues = ss.config_issues([_entry("a", "x"), _entry("a", "x_copy", config_id="x")])
+    assert 'duplicate config id "x" (also used by "x_copy")' in issues[("a", "x")]
+    assert 'duplicate config id "x" (also used by "x")' in issues[("a", "x_copy")]
+    assert 'config id "x" does not match its file name "x_copy"' in issues[("a", "x_copy")]
+
+
+def test_config_id_not_matching_file_name():
+    issues = ss.config_issues([_entry("a", "x", config_id="other")])
+    assert issues == {("a", "x"): ['config id "other" does not match its file name "x"']}
+
+
+def test_invalid_config_reported_with_its_error():
+    issues = ss.config_issues([_entry("a", "x", config_id=None, error="invalid JSON")])
+    assert issues == {("a", "x"): ["config invalid: invalid JSON"]}
+
+
+def test_missing_columns_resolves_old_names_and_members():
+    variables = [
+        VariableSpec(raw_name="AirT_C"),
+        VariableSpec(raw_name="RH_new", old_names=["RH"]),
+        VariableSpec(raw_name="WS_ms"),
+        VariableSpec(
+            standard_name="soil_temperature",
+            extra_dimension={"name": "depth", "units": "m"},
+            members=[
+                {"raw_name": "Tsoil_1", "dimension_value": 0.1},
+                {"raw_name": "Tsoil_2", "dimension_value": 0.2},
+            ],
+        ),
+    ]
+    file_columns = ["RECORD", "AirT_C", "RH", "Tsoil_1"]
+    assert ss.missing_columns(variables, file_columns) == ["WS_ms", "Tsoil_2"]
