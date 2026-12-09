@@ -172,7 +172,7 @@ def test_dataset_without_data_file_listed_as_problem(app, sample_config_dir, tmp
 # --- mount-free: a small TOA5 station written into tmp_path ------------------
 
 
-def _write_station(tmp_path: Path) -> DatasetLocation:
+def _write_station(tmp_path: Path, *, extra_column: bool = True) -> DatasetLocation:
     """A logger table with 6 h of 10-minute records ending at 13:50, a battery
     column, RH dead in the last hour, and a config that also maps a column the
     file doesn't have."""
@@ -194,7 +194,9 @@ def _write_station(tmp_path: Path) -> DatasetLocation:
     config["id"] = "tmp_station"
     config["metadata"]["title"] = "Temporary test station"
     config["source_config"]["file_pattern"] = "Tmp/Tmp_Table.dat"
-    config["variables"] = [{"raw_name": "AirT_C"}, {"raw_name": "Snow_depth"}]
+    config["variables"] = [{"raw_name": "AirT_C"}]
+    if extra_column:
+        config["variables"].append({"raw_name": "Snow_depth"})
     config_dir = tmp_path / "configs"
     config_dir.mkdir()
     (config_dir / "tmp_station.json").write_text(json.dumps(config), encoding="utf-8")
@@ -257,3 +259,12 @@ def test_config_that_cannot_be_loaded_is_a_problem(app, tmp_path):
 
     assert "vanished" in body
     assert "config invalid: could not be loaded" in body
+
+
+def test_station_with_matching_config_has_no_config_warning(app, tmp_path):
+    location = _write_station(tmp_path, extra_column=False)
+    body = html.unescape(_client_for(app, [location]).get("/status").text)
+
+    assert "TMP_LOGGER" in body
+    assert 'class="st-issues"' not in body
+    assert "configured columns not in data file" not in body
