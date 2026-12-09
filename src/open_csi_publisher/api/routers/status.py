@@ -61,6 +61,7 @@ def status_page(
             "now": now,
             "window_hours": hours,
             "hour_ends": [now - timedelta(hours=hours - 1 - i) for i in range(hours)],
+            "hour": timedelta(hours=1),
             "sparkline": _sparkline,
             "branding": branding,
             "user": user,
