@@ -92,6 +92,16 @@ def test_status_url_overrides_status_page_url(monkeypatch):
     assert Settings().status_page_url == "https://observations.example.org/status"
 
 
+def test_status_refresh_seconds_default(monkeypatch):
+    monkeypatch.delenv("STATUS_REFRESH_SECONDS", raising=False)
+    assert Settings().status_refresh_seconds == 120.0
+
+
+def test_status_refresh_seconds_overridable_via_env_var(monkeypatch):
+    monkeypatch.setenv("STATUS_REFRESH_SECONDS", "300")
+    assert Settings().status_refresh_seconds == 300.0
+
+
 def test_dataset_build_timeout_seconds_default(monkeypatch):
     monkeypatch.delenv("DATASET_BUILD_TIMEOUT_SECONDS", raising=False)
     assert Settings().dataset_build_timeout_seconds == 120.0

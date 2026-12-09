@@ -1,7 +1,9 @@
 """The /status page: is every logger station still reporting, and is what it
 reports usable? Built from data the app already has (configs, file index,
 raw TOA5 columns), so it needs no configuration of its own. The computations
-live in core/station_status.py; this module only gathers the inputs.
+live in core/station_status.py and each dataset's recent records are stored
+and lazily refreshed by index/status_service.py; this module only gathers
+the inputs.
 """
 
 from __future__ import annotations
@@ -23,9 +25,7 @@ from open_csi_publisher.branding import BrandingConfig
 from open_csi_publisher.core import station_status as ss
 from open_csi_publisher.core.config_schema import DatasetConfig
 from open_csi_publisher.core.config_versioning import get_versioned_config
-from open_csi_publisher.core.timeouts import DatasetBuildTimeoutError, run_with_timeout
-from open_csi_publisher.index.service import refresh_and_get_index
-from open_csi_publisher.providers.data.loggernet.fileset import AmbiguousFileSetError
+from open_csi_publisher.index.status_service import get_window_summary
 from open_csi_publisher.settings import settings
 from open_csi_publisher.sources import DatasetLocation
 
@@ -63,6 +63,7 @@ def status_page(
             "hour_ends": [now - timedelta(hours=hours - 1 - i) for i in range(hours)],
             "hour": timedelta(hours=1),
             "sparkline": _sparkline,
+            "refresh_minutes": max(1, round(settings.status_refresh_seconds / 60)),
             "branding": branding,
             "user": user,
             "oidc_enabled": settings.oidc_configured,
@@ -154,67 +155,26 @@ def _read_table(
     *,
     now: datetime,
 ) -> tuple[ss.TableStatus | None, str]:
-    dataset_id = location.dataset_id
-    try:
-        index = refresh_and_get_index(
-            session, dataset_id, config.source_config, location.data_provider
-        )
-    except AmbiguousFileSetError:
-        return None, "more than one live data file matches file_pattern"
-    except DatasetBuildTimeoutError:
-        return None, "listing the data files timed out"
-    except Exception:
-        logger.exception("status page: file index for dataset {} failed", dataset_id)
-        return None, "data files could not be listed"
+    """From the stored summary (index/status_service.py), which is refreshed
+    at most every settings.status_refresh_seconds and only re-reads a data
+    file that changed."""
+    read = get_window_summary(session, location, config, now=now)
+    if read.summary is None:
+        return None, read.issue or "data could not be read"
 
-    live = next((f for f in index if f.file_role == "live"), None)
-    if live is None:
-        return None, "no data file matches file_pattern"
-
-    # Archived files' time_end is an upper bound (core/builder.py's file
-    # selection relies on the same), so this never drops a recent record.
-    start = now - timedelta(hours=ss.WINDOW_HOURS)
-    files = [f for f in index if f is live or (f.time_end is not None and f.time_end >= start)]
-    try:
-        ds = run_with_timeout(
-            location.data_provider.read_range,
-            config.source_config,
-            files,
-            start,
-            None,
-            timeout=settings.dataset_build_timeout_seconds,
-            description=f"status read for dataset {dataset_id!r}",
-        )
-    except DatasetBuildTimeoutError:
-        return None, "reading recent data timed out"
-    except Exception:
-        logger.exception("status page: reading recent data for dataset {} failed", dataset_id)
-        return None, "recent data could not be read"
-
-    missing = ss.missing_columns(config.variables, live.variables)
+    missing = ss.missing_columns(config.variables, read.summary.file_columns)
     if missing:
         issues = [*issues, "configured columns not in data file: " + ", ".join(missing)]
 
-    summary = ss.summarize_window(
-        ds,
-        last_record=live.time_end,
-        file_columns=live.variables,
-        battery_columns=_raw_names(config, lambda v: v.standard_name == "battery_voltage"),
-        string_columns=_raw_names(config, lambda v: v.dtype == "string"),
-    )
     table = ss.build_table_status(
-        summary,
+        read.summary,
         now=now,
-        dataset_id=dataset_id,
+        dataset_id=location.dataset_id,
         source_id=location.source_id,
         title=config.metadata.title,
         issues=issues,
     )
     return table, ""
-
-
-def _raw_names(config: DatasetConfig, predicate) -> list[str]:
-    return [raw for spec in config.variables if predicate(spec) for raw in spec.all_raw_names()]
 
 
 def _sparkline(values: list[float | None]) -> str:

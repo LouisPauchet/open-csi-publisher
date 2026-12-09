@@ -38,7 +38,7 @@
 <div class="st-page">
   <header class="st-head">
     <h1>Station status</h1>
-    <p class="st-sub">Last {{ window_hours }} hours, as of {{ now.strftime('%Y-%m-%d %H:%M') }} UTC. This page refreshes every 5 minutes.</p>
+    <p class="st-sub">Last {{ window_hours }} hours, as of {{ now.strftime('%Y-%m-%d %H:%M') }} UTC. Station data is re-checked at most every {{ refresh_minutes }} min while this page is in use, and a data file is only re-read when it has changed. The page reloads every 5 minutes.</p>
   </header>
 
   <section class="st-kpis" aria-label="Summary">

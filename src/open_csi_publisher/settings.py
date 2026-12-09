@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     def status_page_url(self) -> str:
         return self.status_url or f"{self.root_path}/status"
 
+    # How old a dataset's stored status (status_snapshot table) may get before
+    # a view of /status refreshes it. Refresh is triggered by page views, and
+    # re-parses a data file only when its live file has changed since.
+    status_refresh_seconds: float = 120.0
+
     # Auth seam (implementation_plan.md §10): unset by default, meaning every
     # caller is anonymous (api/auth.py::get_current_user always returns None) and
     # restricted datasets stay hidden, until real Entra ID/OIDC values are
