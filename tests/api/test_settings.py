@@ -74,6 +74,24 @@ def test_root_path_of_just_a_slash_normalizes_to_empty_string(monkeypatch):
     assert Settings().root_path == ""
 
 
+def test_status_page_url_defaults_to_root_path_status(monkeypatch):
+    monkeypatch.delenv("STATUS_URL", raising=False)
+    monkeypatch.setenv("ROOT_PATH", "/catalog")
+    assert Settings().status_page_url == "/catalog/status"
+
+
+def test_status_page_url_without_root_path(monkeypatch):
+    monkeypatch.delenv("STATUS_URL", raising=False)
+    monkeypatch.delenv("ROOT_PATH", raising=False)
+    assert Settings().status_page_url == "/status"
+
+
+def test_status_url_overrides_status_page_url(monkeypatch):
+    monkeypatch.setenv("ROOT_PATH", "/catalog")
+    monkeypatch.setenv("STATUS_URL", "https://observations.example.org/status")
+    assert Settings().status_page_url == "https://observations.example.org/status"
+
+
 def test_dataset_build_timeout_seconds_default(monkeypatch):
     monkeypatch.delenv("DATASET_BUILD_TIMEOUT_SECONDS", raising=False)
     assert Settings().dataset_build_timeout_seconds == 120.0

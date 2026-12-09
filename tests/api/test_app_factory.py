@@ -116,6 +116,23 @@ def test_create_app_prefixes_static_and_nav_links_with_root_path(tmp_path, monke
 
     assert 'href="/csi-publisher/"' in body
     assert "/csi-publisher/static/css/site.css" in body
+    assert 'href="/csi-publisher/status"' in body
+
+
+def test_status_url_moves_only_the_status_nav_link(tmp_path, monkeypatch):
+    # e.g. the catalog under https://host/catalog/ but the status page
+    # published by the proxy at https://host/status
+    _use_throwaway_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings_module.settings, "root_path", "/catalog")
+    monkeypatch.setattr(settings_module.settings, "status_url", "/status")
+    client = TestClient(create_app())
+
+    for page in ("/", "/config-validator", "/status"):
+        body = client.get(page).text
+        assert 'href="/status"' in body, page
+        assert 'href="/catalog/status"' not in body, page
+        assert 'href="/catalog/visualize"' in body, page
+        assert "/catalog/static/css/site.css" in body, page
 
 
 @requires_mount

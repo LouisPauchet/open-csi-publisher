@@ -30,6 +30,18 @@ class Settings(BaseSettings):
     def _normalize_root_path(cls, value: str) -> str:
         return value.rstrip("/")
 
+    # Where the header nav's "Status" link points. Unset, it is
+    # {root_path}/status like every other page. Set it when the proxy also
+    # publishes the status page somewhere else, e.g. the catalog under
+    # https://host/catalog/ (ROOT_PATH=/catalog) but the status page at
+    # https://host/status (STATUS_URL=/status) — see docs/docker.md. Only the
+    # link changes: the app keeps serving the page at /status either way.
+    status_url: str | None = None
+
+    @property
+    def status_page_url(self) -> str:
+        return self.status_url or f"{self.root_path}/status"
+
     # Auth seam (implementation_plan.md §10): unset by default, meaning every
     # caller is anonymous (api/auth.py::get_current_user always returns None) and
     # restricted datasets stay hidden, until real Entra ID/OIDC values are
