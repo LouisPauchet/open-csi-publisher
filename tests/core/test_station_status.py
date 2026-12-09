@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -163,7 +164,7 @@ def test_battery_summary_latest_minimum_and_hourly_minimums():
     values[-1] = 12.4
     ds = _ds({"BattV_Min": (values, "volts", "Min")}, times)
 
-    summary = ss.battery_summary(ds, "BattV_Min", NOW)
+    summary = ss.battery_summary(ss.summarize_window(ds), NOW)
 
     assert summary.column == "BattV_Min"
     assert summary.latest == pytest.approx(12.4)
@@ -177,7 +178,7 @@ def test_battery_summary_latest_minimum_and_hourly_minimums():
 def test_battery_summary_all_nan_is_not_available():
     times = _window_times(6)
     ds = _ds({"BattV_Min": ([np.nan] * 6, "volts", "Min")}, times)
-    summary = ss.battery_summary(ds, "BattV_Min", NOW)
+    summary = ss.battery_summary(ss.summarize_window(ds), NOW)
     assert summary.latest is None
     assert summary.minimum is None
     assert summary.level == "unknown"
@@ -218,7 +219,7 @@ def test_measurement_columns_skip_record_and_string_columns():
 
 
 def test_nan_summary_healthy_station_is_ok():
-    summary = ss.nan_summary(_nan_ds(), NOW)
+    summary = ss.nan_summary(ss.summarize_window(_nan_ds()), NOW)
     assert summary.window_fraction == 0.0
     assert summary.last_hour_fraction == 0.0
     assert summary.hourly_fraction == [0.0] * ss.WINDOW_HOURS
@@ -230,7 +231,7 @@ def test_nan_summary_healthy_station_is_ok():
 def test_nan_summary_hourly_fraction_and_last_hour_share():
     rh = np.full(72, 80.0)
     rh[-6:] = np.nan  # RH dead during the last hour only: 6 of 18 cells
-    summary = ss.nan_summary(_nan_ds(RH=rh), NOW)
+    summary = ss.nan_summary(ss.summarize_window(_nan_ds(RH=rh)), NOW)
     assert summary.last_hour_fraction == pytest.approx(1 / 3)
     assert summary.hourly_fraction[-1] == pytest.approx(1 / 3)
     assert summary.hourly_fraction[0] == 0.0
@@ -243,7 +244,7 @@ def test_nan_summary_flags_and_ranks_columns():
     ws = np.full(72, np.nan)  # dead sensor
     rh = np.full(72, 80.0)
     rh[::2] = np.nan  # half missing
-    summary = ss.nan_summary(_nan_ds(WS_ms=ws, RH=rh), NOW)
+    summary = ss.nan_summary(ss.summarize_window(_nan_ds(WS_ms=ws, RH=rh)), NOW)
     assert summary.flagged_columns == [("WS_ms", 1.0), ("RH", 0.5)]
     assert summary.level == "critical"  # a 100% NAN column means a dead sensor
 
@@ -251,7 +252,7 @@ def test_nan_summary_flags_and_ranks_columns():
 def test_nan_summary_half_missing_column_is_a_warning():
     rh = np.full(72, 80.0)
     rh[:36] = np.nan  # missing in the older half of the window only
-    summary = ss.nan_summary(_nan_ds(RH=rh), NOW)
+    summary = ss.nan_summary(ss.summarize_window(_nan_ds(RH=rh)), NOW)
     assert summary.flagged_columns == [("RH", 0.5)]
     assert summary.last_hour_fraction == 0.0
     assert summary.level == "warning"
@@ -261,7 +262,7 @@ def test_nan_summary_counts_entirely_empty_rows_separately():
     nan = np.full(72, 0.0)
     nan[-3:] = np.nan
     airt, rh, ws = (np.where(np.isnan(nan), np.nan, v) for v in (3.0, 80.0, 5.0))
-    summary = ss.nan_summary(_nan_ds(AirT_C=airt, RH=rh, WS_ms=ws), NOW)
+    summary = ss.nan_summary(ss.summarize_window(_nan_ds(AirT_C=airt, RH=rh, WS_ms=ws)), NOW)
     assert summary.empty_rows[-1] == 3
     assert sum(summary.empty_rows) == 3
     assert summary.last_hour_fraction == pytest.approx(0.5)
@@ -272,14 +273,14 @@ def test_nan_summary_more_than_half_missing_in_last_hour_is_critical():
     nan = np.full(72, 0.0)
     nan[-4:] = np.nan
     airt, rh, ws = (np.where(np.isnan(nan), np.nan, v) for v in (3.0, 80.0, 5.0))
-    summary = ss.nan_summary(_nan_ds(AirT_C=airt, RH=rh, WS_ms=ws), NOW)
+    summary = ss.nan_summary(ss.summarize_window(_nan_ds(AirT_C=airt, RH=rh, WS_ms=ws)), NOW)
     assert summary.last_hour_fraction == pytest.approx(4 / 6)
     assert summary.level == "critical"
 
 
 def test_nan_summary_without_rows_in_window_is_unknown():
     ds = _nan_ds(6).assign_coords(time=_times(NOW - timedelta(days=2), 6))
-    summary = ss.nan_summary(ds, NOW)
+    summary = ss.nan_summary(ss.summarize_window(ds), NOW)
     assert summary.window_fraction is None
     assert summary.last_hour_fraction is None
     assert summary.hourly_fraction == [None] * ss.WINDOW_HOURS
@@ -364,7 +365,11 @@ def _station_ds(station: str, n: int = 72, end: datetime = NOW, batt: float = 12
 
 def test_build_table_status_healthy():
     table = ss.build_table_status(
-        _station_ds("Kapp"), now=NOW, dataset_id="kapp_10min", source_id="real", title="Kapp"
+        ss.summarize_window(_station_ds("Kapp")),
+        now=NOW,
+        dataset_id="kapp_10min",
+        source_id="real",
+        title="Kapp",
     )
     assert table.station_name == "Kapp"
     assert table.logger_model == "CR1000X"
@@ -382,7 +387,7 @@ def test_build_table_status_healthy():
 
 def test_build_table_status_with_config_issue_is_a_warning():
     table = ss.build_table_status(
-        _station_ds("Kapp"),
+        ss.summarize_window(_station_ds("Kapp")),
         now=NOW,
         dataset_id="kapp_10min",
         source_id="real",
@@ -396,7 +401,11 @@ def test_build_table_status_no_rows_in_window_uses_index_last_record():
     empty = _station_ds("Kapp").isel(time=slice(0, 0))
     last = NOW - timedelta(days=3)
     table = ss.build_table_status(
-        empty, now=NOW, dataset_id="kapp", source_id="real", title="Kapp", last_record=last
+        ss.summarize_window(empty, last_record=last),
+        now=NOW,
+        dataset_id="kapp",
+        source_id="real",
+        title="Kapp",
     )
     assert table.last_record == last
     assert table.freshness == "stale"
@@ -407,31 +416,43 @@ def test_build_table_status_no_rows_in_window_uses_index_last_record():
 
 def test_build_table_status_low_battery_is_critical():
     table = ss.build_table_status(
-        _station_ds("Kapp", batt=10.5), now=NOW, dataset_id="k", source_id="s", title="K"
+        ss.summarize_window(_station_ds("Kapp", batt=10.5)),
+        now=NOW,
+        dataset_id="k",
+        source_id="s",
+        title="K",
     )
     assert table.level == "critical"
 
 
 def test_group_by_station_merges_tables_and_orders_worst_first():
     ok_a = ss.build_table_status(
-        _station_ds("Alpha"), now=NOW, dataset_id="alpha_10min", source_id="s", title="A10"
+        ss.summarize_window(_station_ds("Alpha")),
+        now=NOW,
+        dataset_id="alpha_10min",
+        source_id="s",
+        title="A10",
     )
     late_a = ss.build_table_status(
-        _station_ds("Alpha", end=NOW - timedelta(hours=1), batt=12.1),
+        ss.summarize_window(_station_ds("Alpha", end=NOW - timedelta(hours=1), batt=12.1)),
         now=NOW,
         dataset_id="alpha_1h",
         source_id="s",
         title="A1h",
     )
     stale_b = ss.build_table_status(
-        _station_ds("Bravo", end=NOW - timedelta(days=2)),
+        ss.summarize_window(_station_ds("Bravo", end=NOW - timedelta(days=2))),
         now=NOW,
         dataset_id="bravo",
         source_id="s",
         title="B",
     )
     ok_c = ss.build_table_status(
-        _station_ds("Charlie"), now=NOW, dataset_id="charlie", source_id="s", title="C"
+        ss.summarize_window(_station_ds("Charlie")),
+        now=NOW,
+        dataset_id="charlie",
+        source_id="s",
+        title="C",
     )
 
     stations = ss.group_by_station([ok_c, ok_a, stale_b, late_a])
@@ -451,3 +472,37 @@ def test_sparkline_points_scale_into_box_and_skip_gaps():
     assert ss.sparkline_points([None, None], width=30, height=10) == ""
     # a flat series sits in the middle rather than dividing by zero
     assert ss.sparkline_points([12.0, 12.0], width=10, height=10) == "0.0,5.0 10.0,5.0"
+
+
+# --- stored window summary ----------------------------------------------------
+
+
+def test_window_summary_survives_a_json_round_trip():
+    ws = np.full(72, 5.0)
+    ws[-2:] = np.nan
+    summary = ss.summarize_window(
+        _nan_ds(WS_ms=ws), file_columns=["RECORD", "AirT_C"], string_columns=["RH"]
+    )
+    restored = ss.WindowSummary.from_json(json.loads(json.dumps(summary.to_json())))
+    assert restored == summary
+    assert restored.columns == ["AirT_C", "WS_ms"]
+    assert restored.nan_masks[-1] == 0b10
+    assert restored.last_record == NOW
+
+
+def test_status_moves_forward_in_time_without_rereading():
+    ws = np.full(72, 5.0)
+    ws[:36] = np.nan  # WS dead in the older half of the window only
+    summary = ss.summarize_window(_nan_ds(WS_ms=ws))
+
+    later = NOW + timedelta(hours=7)
+    table = ss.build_table_status(summary, now=later, dataset_id="d", source_id="s", title="T")
+
+    # 5 hours of records remain in the window, shifted 7 buckets to the left
+    assert table.hourly_counts == [6] * 5 + [0] * 7
+    assert table.last_record == NOW
+    assert table.age_text == "7 h"
+    assert table.freshness == "late"
+    # the records where WS was NAN have left the window
+    assert table.nan.flagged_columns == []
+    assert table.nan.window_fraction == 0.0

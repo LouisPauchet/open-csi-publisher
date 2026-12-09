@@ -195,16 +195,20 @@ def _read_table(
     if missing:
         issues = [*issues, "configured columns not in data file: " + ", ".join(missing)]
 
-    table = ss.build_table_status(
+    summary = ss.summarize_window(
         ds,
+        last_record=live.time_end,
+        file_columns=live.variables,
+        battery_columns=_raw_names(config, lambda v: v.standard_name == "battery_voltage"),
+        string_columns=_raw_names(config, lambda v: v.dtype == "string"),
+    )
+    table = ss.build_table_status(
+        summary,
         now=now,
         dataset_id=dataset_id,
         source_id=location.source_id,
         title=config.metadata.title,
-        last_record=live.time_end,
         issues=issues,
-        battery_columns=_raw_names(config, lambda v: v.standard_name == "battery_voltage"),
-        string_columns=_raw_names(config, lambda v: v.dtype == "string"),
     )
     return table, ""
 

@@ -12,7 +12,7 @@ any configuration change (no new Settings, no new dataset-config fields).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Iterable, Literal
@@ -164,13 +164,17 @@ def classify_battery(volts: float | None) -> Level:
 
 
 def battery_summary(
-    ds: xr.Dataset, column: str, now: datetime, hours: int = WINDOW_HOURS
-) -> BatterySummary:
+    summary: WindowSummary, now: datetime, hours: int = WINDOW_HOURS
+) -> BatterySummary | None:
     """Latest and minimum voltage over the window, plus the minimum of each
     hourly bucket (the sparkline). NaN readings are ignored, so a battery
-    column that is entirely NaN reports None ("n/a"), never a stale value."""
-    values = _float_values(ds[column])
-    indices = bucket_indices(ds["time"].values, now, hours)
+    column that is entirely NaN reports None ("n/a"), never a stale value.
+    None when the table has no battery column."""
+    if summary.battery_column is None:
+        return None
+    column = summary.battery_column
+    values = np.array([np.nan if v is None else v for v in summary.battery], dtype=float)
+    indices = bucket_indices(summary.time_values(), now, hours)
     in_window = (indices >= 0) & ~np.isnan(values)
 
     hourly_min: list[float | None] = []
@@ -216,16 +220,14 @@ def measurement_columns(ds: xr.Dataset, exclude: Iterable[str] = ()) -> list[str
     ]
 
 
-def nan_summary(
-    ds: xr.Dataset, now: datetime, hours: int = WINDOW_HOURS, exclude: Iterable[str] = ()
-) -> NanSummary:
-    columns = measurement_columns(ds, exclude)
-    indices = bucket_indices(ds["time"].values, now, hours)
+def nan_summary(summary: WindowSummary, now: datetime, hours: int = WINDOW_HOURS) -> NanSummary:
+    columns = summary.columns
+    indices = bucket_indices(summary.time_values(), now, hours)
     in_window = indices >= 0
-    if columns:
-        is_nan = np.column_stack([np.isnan(_float_values(ds[c])) for c in columns])
-    else:
-        is_nan = np.zeros((indices.size, 0), dtype=bool)
+    is_nan = np.array(
+        [[bool(mask >> i & 1) for i in range(len(columns))] for mask in summary.nan_masks],
+        dtype=bool,
+    ).reshape(len(summary.nan_masks), len(columns))
 
     hourly_fraction: list[float | None] = []
     empty_rows: list[int] = []
@@ -267,6 +269,89 @@ def classify_nan(
     if recent > NAN_WARNING_ABOVE or flagged_columns:
         return "warning"
     return "ok"
+
+
+# --- window summary (what gets stored) --------------------------------------
+
+
+@dataclass(frozen=True)
+class WindowSummary:
+    """Everything the status page needs from a table's recent records, small
+    enough to store in the database (state.models.StatusSnapshot) and to
+    re-evaluate at any later `now` without reading a data file again.
+
+    One entry per record in `times`, `nan_masks` and `battery`: bit i of a NAN
+    mask is set when `columns[i]` was NAN in that record."""
+
+    station_name: str
+    logger_model: str
+    table_name: str
+    columns: list[str]
+    times: list[int]
+    """Record timestamps, naive UTC, as whole epoch seconds, ascending."""
+    nan_masks: list[int]
+    battery_column: str | None
+    battery: list[float | None]
+    file_columns: list[str]
+    """Every raw column of the live file, for the missing-columns check."""
+    last_record: datetime | None
+    """The newest record, even when it is older than the window."""
+
+    def time_values(self) -> np.ndarray:
+        return np.array(self.times, dtype="datetime64[s]")
+
+    def to_json(self) -> dict:
+        data = asdict(self)
+        data["last_record"] = self.last_record.isoformat() if self.last_record else None
+        return data
+
+    @classmethod
+    def from_json(cls, data: dict) -> WindowSummary:
+        data = dict(data)
+        last = data.get("last_record")
+        data["last_record"] = datetime.fromisoformat(last) if last else None
+        return cls(**data)
+
+
+def summarize_window(
+    ds: xr.Dataset,
+    *,
+    last_record: datetime | None = None,
+    file_columns: Iterable[str] = (),
+    battery_columns: Iterable[str] = (),
+    string_columns: Iterable[str] = (),
+) -> WindowSummary:
+    """Reduce a table's recent raw columns (TOA5 header attrs included) to a
+    WindowSummary. `last_record` (from the file index) is used when `ds` holds
+    no records; `battery_columns` are the raw names the dataset config maps to
+    battery_voltage, `string_columns` the ones it declares as strings."""
+    ds = ds.sortby("time") if ds.sizes.get("time", 0) > 1 else ds
+    times = _as_datetime64(ds["time"].values).astype("datetime64[s]")
+    columns = measurement_columns(ds, string_columns)
+
+    masks = np.zeros(times.size, dtype=object)
+    for i, name in enumerate(columns):
+        masks = masks + np.isnan(_float_values(ds[name])).astype(object) * (1 << i)
+
+    battery_column = find_battery_column(ds, battery_columns)
+    battery: list[float | None] = []
+    if battery_column is not None:
+        battery = [None if np.isnan(v) else float(v) for v in _float_values(ds[battery_column])]
+
+    if times.size:
+        last_record = datetime.fromisoformat(str(times.max()))
+    return WindowSummary(
+        station_name=str(ds.attrs.get("station_name", "")),
+        logger_model=str(ds.attrs.get("logger_model", "")),
+        table_name=str(ds.attrs.get("table_name", "")),
+        columns=columns,
+        times=[int(t) for t in times.astype(np.int64)],
+        nan_masks=[int(m) for m in masks],
+        battery_column=battery_column,
+        battery=battery,
+        file_columns=list(file_columns),
+        last_record=last_record,
+    )
 
 
 # --- configuration issues ---------------------------------------------------
@@ -393,31 +478,27 @@ class ProblemEntry:
 
 
 def build_table_status(
-    ds: xr.Dataset,
+    summary: WindowSummary,
     *,
     now: datetime,
     dataset_id: str,
     source_id: str,
     title: str,
-    last_record: datetime | None = None,
     issues: Iterable[str] = (),
-    battery_columns: Iterable[str] = (),
-    string_columns: Iterable[str] = (),
     hours: int = WINDOW_HOURS,
 ) -> TableStatus:
-    """`ds` holds a table's raw columns for (at least) the window; its TOA5
-    header attrs name the station. `last_record` comes from the file index and
-    is only used when the window holds no records (a station silent > 12h)."""
-    times = _as_datetime64(ds["time"].values)
-    if times.size:
-        last_record = datetime.fromisoformat(str(times.max().astype("datetime64[us]")))
+    """The status of one table at `now`, from a summary of its recent records
+    that may have been taken earlier: records that have since left the window
+    simply drop out, so no file needs reading again to move `now` forward."""
+    all_times = summary.time_values()
+    times = all_times[bucket_indices(all_times, now, hours) >= 0]
+    last_record = summary.last_record
     age = now - last_record if last_record is not None else None
     interval = detect_interval(times)
     freshness = classify_freshness(age, interval)
 
-    nan = nan_summary(ds, now, hours, exclude=string_columns)
-    battery_column = find_battery_column(ds, battery_columns)
-    battery = battery_summary(ds, battery_column, now, hours) if battery_column else None
+    nan = nan_summary(summary, now, hours)
+    battery = battery_summary(summary, now, hours)
 
     issues = list(issues)
     level = worst(
@@ -430,9 +511,9 @@ def build_table_status(
         dataset_id=dataset_id,
         source_id=source_id,
         title=title,
-        station_name=str(ds.attrs.get("station_name") or dataset_id),
-        logger_model=str(ds.attrs.get("logger_model", "")),
-        table_name=str(ds.attrs.get("table_name", "")),
+        station_name=summary.station_name or dataset_id,
+        logger_model=summary.logger_model,
+        table_name=summary.table_name,
         last_record=last_record,
         age_text=format_age(age),
         freshness=freshness,
