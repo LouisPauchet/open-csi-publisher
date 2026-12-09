@@ -188,3 +188,98 @@ def test_battery_summary_all_nan_is_not_available():
 )
 def test_classify_battery(volts, expected):
     assert ss.classify_battery(volts) == expected
+
+
+# --- NAN detection ----------------------------------------------------------
+
+
+def _nan_ds(n: int = 72, **overrides) -> xr.Dataset:
+    """A healthy station: RECORD, a string status column and 3 numeric sensors,
+    with `overrides` replacing a column's values."""
+    times = _window_times(n)
+    columns = {
+        "RECORD": (np.arange(n), "RN", ""),
+        "MetSENS_Status": (np.array(["OK"] * n, dtype=object), "", "Smp"),
+        "AirT_C": (np.full(n, 3.0), "degC", "Avg"),
+        "RH": (np.full(n, 80.0), "%", "Avg"),
+        "WS_ms": (np.full(n, 5.0), "m/s", "Avg"),
+    }
+    for name, values in overrides.items():
+        _, units, agg = columns[name]
+        columns[name] = (values, units, agg)
+    return _ds(columns, times)
+
+
+def test_measurement_columns_skip_record_and_string_columns():
+    ds = _nan_ds(6)
+    assert ss.measurement_columns(ds) == ["AirT_C", "RH", "WS_ms"]
+    assert ss.measurement_columns(ds, exclude=["RH"]) == ["AirT_C", "WS_ms"]
+
+
+def test_nan_summary_healthy_station_is_ok():
+    summary = ss.nan_summary(_nan_ds(), NOW)
+    assert summary.window_fraction == 0.0
+    assert summary.last_hour_fraction == 0.0
+    assert summary.hourly_fraction == [0.0] * ss.WINDOW_HOURS
+    assert summary.empty_rows == [0] * ss.WINDOW_HOURS
+    assert summary.flagged_columns == []
+    assert summary.level == "ok"
+
+
+def test_nan_summary_hourly_fraction_and_last_hour_share():
+    rh = np.full(72, 80.0)
+    rh[-6:] = np.nan  # RH dead during the last hour only: 6 of 18 cells
+    summary = ss.nan_summary(_nan_ds(RH=rh), NOW)
+    assert summary.last_hour_fraction == pytest.approx(1 / 3)
+    assert summary.hourly_fraction[-1] == pytest.approx(1 / 3)
+    assert summary.hourly_fraction[0] == 0.0
+    assert summary.window_fraction == pytest.approx(6 / (72 * 3))
+    assert summary.flagged_columns == []  # 6/72 is not >= 50% over the window
+    assert summary.level == "warning"
+
+
+def test_nan_summary_flags_and_ranks_columns():
+    ws = np.full(72, np.nan)  # dead sensor
+    rh = np.full(72, 80.0)
+    rh[::2] = np.nan  # half missing
+    summary = ss.nan_summary(_nan_ds(WS_ms=ws, RH=rh), NOW)
+    assert summary.flagged_columns == [("WS_ms", 1.0), ("RH", 0.5)]
+    assert summary.level == "critical"  # a 100% NAN column means a dead sensor
+
+
+def test_nan_summary_half_missing_column_is_a_warning():
+    rh = np.full(72, 80.0)
+    rh[:36] = np.nan  # missing in the older half of the window only
+    summary = ss.nan_summary(_nan_ds(RH=rh), NOW)
+    assert summary.flagged_columns == [("RH", 0.5)]
+    assert summary.last_hour_fraction == 0.0
+    assert summary.level == "warning"
+
+
+def test_nan_summary_counts_entirely_empty_rows_separately():
+    nan = np.full(72, 0.0)
+    nan[-3:] = np.nan
+    airt, rh, ws = (np.where(np.isnan(nan), np.nan, v) for v in (3.0, 80.0, 5.0))
+    summary = ss.nan_summary(_nan_ds(AirT_C=airt, RH=rh, WS_ms=ws), NOW)
+    assert summary.empty_rows[-1] == 3
+    assert sum(summary.empty_rows) == 3
+    assert summary.last_hour_fraction == pytest.approx(0.5)
+    assert summary.level == "warning"
+
+
+def test_nan_summary_more_than_half_missing_in_last_hour_is_critical():
+    nan = np.full(72, 0.0)
+    nan[-4:] = np.nan
+    airt, rh, ws = (np.where(np.isnan(nan), np.nan, v) for v in (3.0, 80.0, 5.0))
+    summary = ss.nan_summary(_nan_ds(AirT_C=airt, RH=rh, WS_ms=ws), NOW)
+    assert summary.last_hour_fraction == pytest.approx(4 / 6)
+    assert summary.level == "critical"
+
+
+def test_nan_summary_without_rows_in_window_is_unknown():
+    ds = _nan_ds(6).assign_coords(time=_times(NOW - timedelta(days=2), 6))
+    summary = ss.nan_summary(ds, NOW)
+    assert summary.window_fraction is None
+    assert summary.last_hour_fraction is None
+    assert summary.hourly_fraction == [None] * ss.WINDOW_HOURS
+    assert summary.level == "unknown"

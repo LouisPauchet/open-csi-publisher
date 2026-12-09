@@ -32,6 +32,13 @@ FALLBACK_ON_TIME = timedelta(hours=1)
 BATTERY_WARNING_BELOW = 11.5
 BATTERY_CRITICAL_BELOW = 11.0
 
+# Share of NAN cells in the measurement columns. A column flagged at
+# NAN_COLUMN_FLAG over the window points to a failing sensor; at 100% it is
+# dead or disconnected.
+NAN_WARNING_ABOVE = 0.10
+NAN_CRITICAL_ABOVE = 0.50
+NAN_COLUMN_FLAG = 0.50
+
 Freshness = Literal["ok", "late", "stale"]
 Level = Literal["ok", "unknown", "warning", "critical"]
 
@@ -171,6 +178,91 @@ def battery_summary(
     latest = float(valid[-1]) if valid.size else None
     minimum = float(valid.min()) if valid.size else None
     return BatterySummary(column, latest, minimum, hourly_min, classify_battery(latest))
+
+
+# --- NAN detection ----------------------------------------------------------
+
+_NON_MEASUREMENT = {"RECORD", "TIMESTAMP"}
+
+
+@dataclass(frozen=True)
+class NanSummary:
+    hourly_fraction: list[float | None]
+    """Share of NAN cells per hourly bucket; None for an hour without records."""
+    empty_rows: list[int]
+    """Records per hourly bucket in which every measurement is NAN."""
+    last_hour_fraction: float | None
+    window_fraction: float | None
+    flagged_columns: list[tuple[str, float]]
+    """(column, NAN share over the window) at or above NAN_COLUMN_FLAG, worst first."""
+    level: Level
+
+
+def measurement_columns(ds: xr.Dataset, exclude: Iterable[str] = ()) -> list[str]:
+    """Numeric data columns: the record number and string columns (status text
+    such as MetSENS_Status) are not measurements, and neither is anything in
+    `exclude` (columns the dataset config declares as strings)."""
+    skip = set(exclude)
+    return [
+        str(name)
+        for name, var in ds.data_vars.items()
+        if str(name).upper() not in _NON_MEASUREMENT
+        and name not in skip
+        and var.dtype.kind in "fiu"
+    ]
+
+
+def nan_summary(
+    ds: xr.Dataset, now: datetime, hours: int = WINDOW_HOURS, exclude: Iterable[str] = ()
+) -> NanSummary:
+    columns = measurement_columns(ds, exclude)
+    indices = bucket_indices(ds["time"].values, now, hours)
+    in_window = indices >= 0
+    if columns:
+        is_nan = np.column_stack([np.isnan(_float_values(ds[c])) for c in columns])
+    else:
+        is_nan = np.zeros((indices.size, 0), dtype=bool)
+
+    hourly_fraction: list[float | None] = []
+    empty_rows: list[int] = []
+    for i in range(hours):
+        bucket = is_nan[indices == i]
+        hourly_fraction.append(float(bucket.mean()) if bucket.size else None)
+        empty_rows.append(int(bucket.all(axis=1).sum()) if bucket.size else 0)
+
+    window = is_nan[in_window]
+    window_fraction = float(window.mean()) if window.size else None
+    flagged: list[tuple[str, float]] = []
+    if window.size:
+        for name, fraction in zip(columns, window.mean(axis=0)):
+            if fraction >= NAN_COLUMN_FLAG:
+                flagged.append((name, float(fraction)))
+    flagged.sort(key=lambda item: (-item[1], item[0]))
+
+    last_hour = hourly_fraction[-1] if hours else None
+    return NanSummary(
+        hourly_fraction=hourly_fraction,
+        empty_rows=empty_rows,
+        last_hour_fraction=last_hour,
+        window_fraction=window_fraction,
+        flagged_columns=flagged,
+        level=classify_nan(last_hour, window_fraction, flagged),
+    )
+
+
+def classify_nan(
+    last_hour_fraction: float | None,
+    window_fraction: float | None,
+    flagged_columns: list[tuple[str, float]],
+) -> Level:
+    if window_fraction is None:
+        return "unknown"
+    recent = last_hour_fraction if last_hour_fraction is not None else window_fraction
+    if recent > NAN_CRITICAL_ABOVE or any(f >= 1.0 for _, f in flagged_columns):
+        return "critical"
+    if recent > NAN_WARNING_ABOVE or flagged_columns:
+        return "warning"
+    return "ok"
 
 
 def _float_values(var: xr.DataArray) -> np.ndarray:
