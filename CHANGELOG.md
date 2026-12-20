@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.9.0](https://github.com/LouisPauchet/open-csi-publisher/compare/open-csi-publisher-v0.8.0...open-csi-publisher-v0.9.0) (2026-12-09)
+
+
+### Features
+
+* **status:** add station status page ([9248834](https://github.com/LouisPauchet/open-csi-publisher/commit/92488340356560e3663f5e3284a3ec34702bbb1e))
+* **status:** build per-table status and group tables by station ([c8e02b2](https://github.com/LouisPauchet/open-csi-publisher/commit/c8e02b24b87e5ce68015221d3bc51553cdc6e7f1))
+* **status:** clearer status page layout ([85b7166](https://github.com/LouisPauchet/open-csi-publisher/commit/85b716601b4b62cfa714c675e31076a044693903))
+* **status:** detect battery voltage column and summarise it ([5d81989](https://github.com/LouisPauchet/open-csi-publisher/commit/5d81989bcd9b400b5e4ae03dffe2f0e901fb2d9a))
+* **status:** detect dataset configuration issues ([3a85107](https://github.com/LouisPauchet/open-csi-publisher/commit/3a8510786a3ea9a854228d28e0e426a4dd7cf209))
+* **status:** detect high NAN share in recent measurements ([c1793f9](https://github.com/LouisPauchet/open-csi-publisher/commit/c1793f97d8013dac6d446d48d8ec31aa4a7c19bc))
+* **status:** link the status page from the header nav ([3f30f2d](https://github.com/LouisPauchet/open-csi-publisher/commit/3f30f2dbd2d68b4ad42bd4747c02b655a5b42a7c))
+* **status:** logging interval, hourly record counts and freshness ([7e1ff73](https://github.com/LouisPauchet/open-csi-publisher/commit/7e1ff738f657f7de1bd09be515eaef78c6148eb4))
+* **status:** optional STATUS_URL for the status nav link ([e57a5d8](https://github.com/LouisPauchet/open-csi-publisher/commit/e57a5d8b7ba3c8c75ee6e88bf4890e650caf8e76))
+* **status:** serve station status from stored snapshots ([c3c4ddd](https://github.com/LouisPauchet/open-csi-publisher/commit/c3c4ddd24dacbf9747749903e8476b66b7766314))
+* **status:** station status page ([1290558](https://github.com/LouisPauchet/open-csi-publisher/commit/12905587a0abe6540c1dc7da1d1889ff0258668a))
+* **status:** store station status snapshots in the database ([6fe3916](https://github.com/LouisPauchet/open-csi-publisher/commit/6fe3916175a3d644c736acfeca8cd0f84ec767f1))
+
+
+### Bug Fixes
+
+* **status:** scroll the status page with the window ([da44822](https://github.com/LouisPauchet/open-csi-publisher/commit/da44822d340c2e0bf8fee1188d01cda0e707bf3f))
+
+
+### Documentation
+
+* publish the status page at its own URL ([955946c](https://github.com/LouisPauchet/open-csi-publisher/commit/955946c5fb787b95214ca520d40625e8ad80e319))
+* STATUS_REFRESH_SECONDS and stored station status ([a3efd80](https://github.com/LouisPauchet/open-csi-publisher/commit/a3efd80b2ae2ccbab39af12ee7b6ba1d75b03df9))
+
 ## [0.8.0](https://github.com/LouisPauchet/open-csi-publisher/compare/open-csi-publisher-v0.7.1...open-csi-publisher-v0.8.0) (2026-10-10)
 
 
